@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <!-- Nothing may be sent anywhere: the page can only load its own files. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="theme-color" content="#14171c">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="DWG View">
+  <title>DWG View</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="icon" href="icon-192.png">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <main id="stage">
+    <canvas id="view" aria-label="Drawing"></canvas>
+    <canvas id="loupe" hidden></canvas>
+
+    <div id="file-name" class="pill" dir="auto" hidden></div>
+
+    <section id="empty">
+      <h1>DWG View</h1>
+      <p>Open a drawing from the Files app.<br>It is read on this phone and never uploaded.</p>
+      <button id="empty-open" class="primary">Open drawing</button>
+      <p id="install-hint" class="quiet">To keep it on your Home Screen: tap Share, then “Add to Home Screen”.</p>
+      <p id="offline-ready" class="quiet" hidden>Ready to use offline.</p>
+      <p class="quiet"><a href="about.html">About and licence</a></p>
+    </section>
+
+    <div id="loading" hidden role="status">
+      <div class="spinner"></div>
+      <p id="loading-text"></p>
+      <button id="cancel">Cancel</button>
+    </div>
+
+    <div id="toast" class="panel" hidden role="alert"></div>
+
+    <div id="measure-panel" class="panel" hidden>
+      <div class="row">
+        <strong id="measure-value"></strong>
+        <select id="unit" aria-label="Drawing units"></select>
+        <button id="measure-clear">Clear</button>
+      </div>
+      <div id="measure-hint" class="quiet"></div>
+    </div>
+
+    <section id="layers" class="sheet" hidden aria-label="Layers">
+      <header>
+        <h2>Layers</h2>
+        <button id="layers-all">All on</button>
+        <button id="layers-none">All off</button>
+        <button id="layers-close">Done</button>
+      </header>
+      <input id="layer-search" type="search" placeholder="Search layers" autocomplete="off" autocorrect="off" autocapitalize="off">
+      <div id="layer-list"></div>
+    </section>
+
+    <nav>
+      <button id="open-button">
+        <svg viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l2 2.5h9A1.5 1.5 0 0 1 21 9v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18z"/></svg>Open
+      </button>
+      <button id="layers-button" disabled aria-pressed="false">
+        <svg viewBox="0 0 24 24"><path d="m12 4 9 4.5-9 4.5-9-4.5zM3 13l9 4.5 9-4.5M3 16.5 12 21l9-4.5"/></svg>Layers
+      </button>
+      <button id="measure-button" disabled aria-pressed="false">
+        <svg viewBox="0 0 24 24"><path d="M3 16 16 3l5 5L8 21zM7 12l2 2M10 9l3 3M13 6l2 2"/></svg>Measure
+      </button>
+      <button id="fit-button" disabled>
+        <svg viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5M8 8h8v8H8z"/></svg>Fit
+      </button>
+      <button id="theme-button">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 1 0 16z" class="solid"/></svg>Light/Dark
+      </button>
+    </nav>
+    <input id="file" type="file" hidden>
+  </main>
+</body>
+</html>

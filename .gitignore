@@ -1,0 +1,5 @@
+node_modules/
+dist/
+# drawings stay private
+*.dwg
+*.dxf

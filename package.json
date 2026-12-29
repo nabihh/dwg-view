@@ -1,0 +1,17 @@
+{
+  "name": "dwg-view",
+  "version": "1.0.0",
+  "description": "DWG viewer PWA for iPhone; files never leave the device",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "build": "node build.mjs"
+  },
+  "license": "GPL-3.0-or-later",
+  "dependencies": {
+    "@mlightcad/libredwg-web": "^0.10.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "type": "module"
+}
