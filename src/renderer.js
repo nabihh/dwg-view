@@ -1,7 +1,7 @@
 // Canvas 2D renderer. The drawing is painted progressively into a back buffer; while the user
 // is pinching or panning, the last finished frame is moved and scaled, so gestures stay smooth
 // no matter how big the drawing is.
-import { M, L, A, mul } from './geom.js';
+import { M, L, A, mul, inside } from './geom.js';
 import { aciRgb } from './colors.js';
 
 export const THEMES = {
@@ -152,6 +152,18 @@ export function createRenderer(canvas) {
     return l;
   }
 
+  /** Mask drawing to a placement's XCLIP boundaries. Pair with c.restore(). */
+  function clipTo(c, inst, v, pr) {
+    c.save();
+    c.setTransform(v.s * pr, 0, 0, -v.s * pr, v.x * pr, v.y * pr);
+    for (const ring of inst.clips) {
+      c.beginPath();
+      ring.forEach((p, i) => (i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])));
+      c.closePath();
+      c.clip();
+    }
+  }
+
   function drawText(c, t, v, pr, m = t.m) {
     const [a, b, cc, d, e, f] = m;
     const px = Math.hypot(cc, d) * v.s * pr; // height on screen, device px
@@ -243,7 +255,16 @@ export function createRenderer(canvas) {
         const [a, b, cc, d, e, f] = inst.m;
         const s = v.s * pr;
         const set = () => c.setTransform(a * s, -b * s, cc * s, -d * s, (e * v.s + v.x) * pr, (-f * v.s + v.y) * pr);
-        yield* shapes(def.fills, def.batches, pass, set, Math.sqrt(Math.abs(a * d - b * cc)), false);
+        const run = shapes(def.fills, def.batches, pass, set, Math.sqrt(Math.abs(a * d - b * cc)), false);
+        if (!inst.clips) yield* run;
+        else {
+          clipTo(c, inst, v, pr);
+          // never pause while masked: an abandoned frame would leave the mask on the canvas
+          while (!run.next().done);
+          c.restore();
+          c.setLineDash([]);
+          if ((work += 500) > 6000) (work = 0), yield;
+        }
       }
     }
     c.setLineDash([]);
@@ -261,7 +282,9 @@ export function createRenderer(canvas) {
       for (const d of scene.defs[inst.def].dots) {
         if (!shown(d)) continue;
         const [a, b, cc, dd, e, f] = inst.m;
-        dot(d, a * d.x + cc * d.y + e, b * d.x + dd * d.y + f);
+        const x = a * d.x + cc * d.y + e, y = b * d.x + dd * d.y + f;
+        if (inst.clips && !inst.clips.every((ring) => inside([x, y], ring))) continue;
+        dot(d, x, y);
         if ((work += 4) > 6000) (work = 0), yield;
       }
     for (const t of scene.texts) {
@@ -272,7 +295,9 @@ export function createRenderer(canvas) {
     for (const inst of insts) {
       for (const t of scene.defs[inst.def].texts) {
         if (!shown(t)) continue;
+        if (inst.clips) clipTo(c, inst, v, pr);
         drawText(c, t, v, pr, mul(inst.m, t.m));
+        if (inst.clips) c.restore();
         if ((work += 300) > 3000) (work = 0), yield;
       }
     }

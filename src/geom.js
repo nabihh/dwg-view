@@ -179,3 +179,13 @@ export function throughPoints(pts, closed) {
   }
   return out;
 }
+
+/** Point in polygon (even-odd). */
+export function inside([x, y], ring) {
+  let odd = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [ax, ay] = ring[i], [bx, by] = ring[j];
+    if (ay > y !== by > y && x < ((bx - ax) * (y - ay)) / (by - ay) + ax) odd = !odd;
+  }
+  return odd;
+}

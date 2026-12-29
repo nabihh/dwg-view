@@ -1,4 +1,5 @@
 import { createRenderer } from './renderer.js';
+import { inside } from './geom.js';
 import { UNITS, unitFromHeader, formatLength } from './units.js';
 
 const $ = (id) => document.getElementById(id);
@@ -123,7 +124,7 @@ function snapAt(x, y, radius = 22) {
         if (list) consider(list);
       }
   // end points inside shared blocks, for the placements under the finger
-  for (const { def, m, box } of scene.insts) {
+  for (const { def, m, box, clips } of scene.insts) {
     if (wx < box[0] - r || wx > box[2] + r || wy < box[1] - r || wy > box[3] + r) continue;
     const q = scene.defs[def].snaps;
     for (let i = 0; i < q.length; i += 4) {
@@ -131,6 +132,7 @@ function snapAt(x, y, radius = 22) {
       const d = (x1 - wx) ** 2 + (y1 - wy) ** 2;
       if (d > bestD) continue;
       if (!scene.layers[q[i + 2]].visible || (q[i + 3] >= 0 && !scene.layers[q[i + 3]].visible)) continue;
+      if (clips && !clips.every((ring) => inside([x1, y1], ring))) continue; // clipped away
       (bestD = d), (best = [x1, y1]);
     }
   }

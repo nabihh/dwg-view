@@ -67,3 +67,18 @@ test('a repeated heavy block is stored once, with its insertion styles and snaps
   assert.equal(c.m[4] - a.m[4], 200);
   assert.equal(s.extents[2] - s.extents[0], 239);
 });
+
+test('a clipped block keeps its boundary, and the fit ignores what is cut off', () => {
+  const block = { name: 'PLAN', handle: 'B1', basePoint: { x: 10, y: 0 }, entities: [line(10, 0, 1010, 1000)] };
+  const insert = { type: 'INSERT', layer: 'A', name: 'PLAN', insertionPoint: { x: 500, y: 0 }, xScale: 1, yScale: 1, ownerDictionaryHardId: 'D1' };
+  const data = db([insert], [block]);
+  data.objects = {
+    DICTIONARY: [{ handle: 'D1', entries: { ACAD_FILTER: 'D2' } }, { handle: 'D2', entries: { SPATIAL: 'F1' } }],
+    SPATIAL_FILTER: [{ handle: 'F1', vertices: [{ x: 10, y: 0 }, { x: 110, y: 50 }] }],
+  };
+  const s = flatten(data);
+  assert.equal(s.insts.length, 1);
+  assert.equal(s.insts[0].clips[0].length, 4);
+  assert.equal(s.extents[2] - s.extents[0], 100);
+  assert.equal(s.extents[3] - s.extents[1], 50);
+});

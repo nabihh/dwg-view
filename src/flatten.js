@@ -1,5 +1,5 @@
 // Turns a parsed DwgDatabase into flat draw primitives. No DOM: runs in the worker and in Node tests.
-import { IDENTITY, mul, translate, rotate, scale, apply, ocs, M, L, A, Z, sweep, arcPath, bulgeTo, tessellate, bspline, throughPoints } from './geom.js';
+import { IDENTITY, mul, translate, rotate, scale, apply, ocs, M, L, A, Z, sweep, arcPath, bulgeTo, tessellate, bspline, throughPoints, inside } from './geom.js';
 import { parseMText, decodeControlCodes } from './mtext.js';
 
 export const PASS = { HATCH: 0, PATTERN: 1, WIPEOUT: 2, FILL: 3, STROKE: 4 };
@@ -18,15 +18,6 @@ const conformal = (t) => {
 
 const pt = (p) => p && Number.isFinite(p.x) && Number.isFinite(p.y);
 const upper = (s) => String(s ?? '').toUpperCase();
-
-function inside([x, y], ring) {
-  let odd = false;
-  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
-    const [ax, ay] = ring[i], [bx, by] = ring[j];
-    if (ay > y !== by > y && x < ((bx - ax) * (y - ay)) / (by - ay) + ax) odd = !odd;
-  }
-  return odd;
-}
 
 export function flatten(db, onProgress = () => {}) {
   const layers = [];
@@ -59,6 +50,23 @@ export function flatten(db, onProgress = () => {}) {
   }
   const textStyles = new Map(db.tables.STYLE.entries.map((s) => [upper(s.name), s]));
   const dimStyles = new Map(db.tables.DIMSTYLE.entries.map((s) => [upper(s.name), s]));
+  // XCLIP boundaries hang off the insert: its dictionary -> ACAD_FILTER -> SPATIAL
+  const byHandle = (list) => new Map((list || []).map((o) => [o.handle, o]));
+  const dictionaries = byHandle(db.objects?.DICTIONARY);
+  const filters = byHandle(db.objects?.SPATIAL_FILTER);
+
+  /** The clip polygon of an insert, in the coordinates of its block definition; null if unclipped. */
+  const clipOf = (e) => {
+    const dict = dictionaries.get(dictionaries.get(e.ownerDictionaryHardId)?.entries?.ACAD_FILTER);
+    const f = filters.get(dict?.entries?.SPATIAL);
+    if (!f?.vertices || f.vertices.length < 2) return null;
+    let v = f.vertices;
+    if (v.length === 2) v = [v[0], { x: v[1].x, y: v[0].y }, v[1], { x: v[0].x, y: v[1].y }]; // rectangle
+    const k = f.invertBlockMatrix; // 3x4, row by row
+    const out = v.map((p) => (k?.length === 12 ? [k[0] * p.x + k[1] * p.y + k[3], k[4] * p.x + k[5] * p.y + k[7]] : [p.x, p.y]));
+    return out.every((p) => p.every(Number.isFinite)) ? out : null;
+  };
+
   const ltscale = db.header.LTSCALE > 0 ? db.header.LTSCALE : 1;
 
   let sink = newSink(); // where geometry goes: the drawing, or a shared block being built
@@ -471,18 +479,18 @@ export function flatten(db, onProgress = () => {}) {
   };
 
   /** The block's geometry in its own coordinates, built once per distinct inherited style. */
-  const sharedBlock = (e, st, block, depth, stack) => {
+  const sharedBlock = (e, st, block, depth, stack, always) => {
     const frozen = layers[layerIndex.get(upper(e.layer || '0')) ?? 0].frozen;
     const key = `${block.handle}|${upper(block.name)}|${st.layer}|${st.color}|${st.lt}|${st.gate}|${frozen}`;
     let def = defs.get(key);
-    if (def !== undefined) return def;
+    if (def || (def === null && !always)) return def;
     const outer = sink;
     const before = budget;
     sink = newSink();
     try {
       insertBlock(e, st, translate(-(block.basePoint?.x || 0), -(block.basePoint?.y || 0)), block, depth, stack);
       // light blocks and construction lines are simply copied into place
-      def = !sink.infinite.length && (sink.weight >= SHARE_MIN || sink.insts.length) ? sink : null;
+      def = always || (!sink.infinite.length && (sink.weight >= SHARE_MIN || sink.insts.length)) ? sink : null;
       if (!def) budget = before;
     } finally {
       sink = outer;
@@ -648,7 +656,8 @@ export function flatten(db, onProgress = () => {}) {
       case 'INSERT': {
         const block = blocks.get(upper(e.name));
         // Attributes are already in the coordinates of the space that holds the insert.
-        const attribs = () => (e.attribs || []).forEach((a) => draw(a, m, { layer: st.layer, color: st.color, lt: st.lt, gate: st.gate }, depth, stack));
+        const attribs = (keep = () => true) =>
+          (e.attribs || []).filter(keep).forEach((a) => draw(a, m, { layer: st.layer, color: st.color, lt: st.lt, gate: st.gate }, depth, stack));
         if (!block) {
           attribs();
           break;
@@ -659,6 +668,10 @@ export function flatten(db, onProgress = () => {}) {
         }
         const world = mul(m, ocs(e.extrusionDirection));
         const p = e.insertionPoint;
+        const boundary = clipOf(e);
+        // relative to the base point, like the shared block's geometry
+        const clip = boundary && boundary.map(([x, y]) => [x - (block.basePoint?.x || 0), y - (block.basePoint?.y || 0)]);
+        let outline = null; // clip polygon where this insert places it, for its attributes
         const cols = Math.min(e.columnCount || 1, 200), rows = Math.min(e.rowCount || 1, 200);
         for (let r = 0; r < rows; r++)
           for (let c = 0; c < cols; c++) {
@@ -667,11 +680,17 @@ export function flatten(db, onProgress = () => {}) {
             t = mul(t, translate(c * (e.columnSpacing || 0), r * (e.rowSpacing || 0)));
             t = mul(t, scale(e.xScale || 1, e.yScale || 1));
             snapW(st, world, p);
-            const def = !inDimension && depth < MAX_DEPTH && !stack.has(block) && conformal(t) ? sharedBlock(e, st, block, depth, stack) : null;
-            if (def) sink.insts.push({ def, m: t });
+            // a clipped block is always kept as its own placement, so it can be masked when drawn
+            const share = !stack.has(block) && depth < MAX_DEPTH && (clip || (!inDimension && conformal(t)));
+            const def = share ? sharedBlock(e, st, block, depth, stack, !!clip) : null;
+            if (clip) outline = clip.map(([x, y]) => apply(t, x, y));
+            if (def) sink.insts.push({ def, m: t, clip });
             else insertBlock(e, st, mul(t, translate(-(block.basePoint?.x || 0), -(block.basePoint?.y || 0))), block, depth, stack);
           }
-        attribs();
+        attribs((a) => {
+          const at = (a.text && typeof a.text === 'object' ? a.text : a).startPoint;
+          return !outline || !pt(at) || inside(apply(m, at.x, at.y), outline.map((q) => apply(m, q[0], q[1])));
+        });
         break;
       }
       case 'DIMENSION': {
@@ -974,7 +993,7 @@ const packFill = (f, ox, oy) => ({ pass: f.pass, layer: f.layer, gate: f.gate, c
 function finish(s) {
   // Unroll the tree of shared blocks into one flat list of placements.
   const defList = [], placed = [];
-  const place = (def, m) => {
+  const place = (def, m, clips) => {
     if (placed.length >= 2e5) return;
     if (def.index === undefined) {
       def.index = defList.length;
@@ -983,10 +1002,18 @@ function finish(s) {
       measureItems(def, own);
       def.box = own.filter((b) => b.every(Number.isFinite)).reduce(union, empty());
     }
-    if (def.box[2] >= def.box[0]) placed.push({ def: def.index, m, box: corners(m, def.box) });
-    for (const child of def.insts) place(child.def, mul(m, child.m));
+    if (def.box[2] >= def.box[0]) {
+      // only what is inside the clip boundaries counts towards the extents
+      const box = (clips || []).reduce((b, ring) => {
+        const xs = ring.map((q) => q[0]), ys = ring.map((q) => q[1]);
+        return [Math.max(b[0], Math.min(...xs)), Math.max(b[1], Math.min(...ys)), Math.min(b[2], Math.max(...xs)), Math.min(b[3], Math.max(...ys))];
+      }, corners(m, def.box));
+      if (box[2] >= box[0] && box[3] >= box[1]) placed.push({ def: def.index, m, box, clips });
+    }
+    for (const child of def.insts) descend(child, mul(m, child.m), clips);
   };
-  for (const inst of s.insts) place(inst.def, inst.m);
+  const descend = (inst, m, clips) => place(inst.def, m, inst.clip ? [...(clips || []), inst.clip.map(([x, y]) => apply(m, x, y))] : clips);
+  for (const inst of s.insts) descend(inst, inst.m);
 
   const sink = { ...s, batches: new Map(s.batches.map((b, i) => [i, b])) };
   const itemBoxes = [];
@@ -1038,7 +1065,7 @@ function finish(s) {
     dots: s.dots.map((d) => ({ ...d, x: d.x - ox, y: d.y - oy })),
     snaps,
     defs,
-    insts: placed.map((p) => ({ def: p.def, m: moved(p.m), box: local(p.box) })),
+    insts: placed.map((p) => ({ def: p.def, m: moved(p.m), box: local(p.box), clips: p.clips?.map((ring) => ring.map(([x, y]) => [x - ox, y - oy])) })),
     origin: [ox, oy],
     extents: local(extents),
     units: s.units,
