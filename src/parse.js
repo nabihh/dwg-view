@@ -79,7 +79,7 @@ export async function parseDrawing(buffer, wasmDir, progress = () => {}) {
   for (const name of dropped.values()) kinds.set(name, (kinds.get(name) || 0) + 1);
   for (const [name, n] of kinds) scene.warnings.push(`${n} “${name}” object(s) are not supported`);
   if (failed) scene.warnings.unshift(`${failed} object(s) could not be read`);
-  if (!scene.batches.length && !scene.fills.length && !scene.texts.length && !scene.dots.length) {
+  if (!scene.batches.length && !scene.fills.length && !scene.texts.length && !scene.dots.length && !scene.insts.length) {
     if (!db.tables.BLOCK_RECORD.entries.length) throw new Error('Could not read this file. It may be damaged or from an unsupported version.');
     scene.warnings.unshift('nothing drawable was found');
   }

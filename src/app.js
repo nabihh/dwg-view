@@ -46,6 +46,8 @@ function visibleExtents() {
   for (const b of scene.batches) if (on(b)) b.chunks.forEach((c) => add(c.box));
   for (const f of scene.fills) if (on(f)) add(f.box);
   for (const t of scene.texts) if (on(t)) add(t.box);
+  const used = scene.defs.map((d) => [...d.batches, ...d.fills, ...d.texts, ...d.dots].some(on));
+  for (const i of scene.insts) if (used[i.def]) add(i.box);
   return out[2] >= out[0] && out[3] >= out[1] ? out : e;
 }
 
@@ -120,6 +122,18 @@ function snapAt(x, y, radius = 22) {
         const list = map.get(`${i},${j}`);
         if (list) consider(list);
       }
+  // end points inside shared blocks, for the placements under the finger
+  for (const { def, m, box } of scene.insts) {
+    if (wx < box[0] - r || wx > box[2] + r || wy < box[1] - r || wy > box[3] + r) continue;
+    const q = scene.defs[def].snaps;
+    for (let i = 0; i < q.length; i += 4) {
+      const x1 = m[0] * q[i] + m[2] * q[i + 1] + m[4], y1 = m[1] * q[i] + m[3] * q[i + 1] + m[5];
+      const d = (x1 - wx) ** 2 + (y1 - wy) ** 2;
+      if (d > bestD) continue;
+      if (!scene.layers[q[i + 2]].visible || (q[i + 3] >= 0 && !scene.layers[q[i + 3]].visible)) continue;
+      (bestD = d), (best = [x1, y1]);
+    }
+  }
   return best ? { p: best, snapped: true } : { p: [wx, wy], snapped: false };
 }
 
@@ -398,6 +412,7 @@ const setAll = (visible) => {
 
 // ---- loading ------------------------------------------------------------------
 let worker = null;
+let loadingName = '';
 function toast(message, ms = 6000) {
   const t = $('toast');
   t.textContent = message;
@@ -407,6 +422,8 @@ function toast(message, ms = 6000) {
 }
 
 function busy(text) {
+  if (text && loadingName) store.set('loading', `${loadingName}: ${text}`);
+  else if (!text) store.set('loading', '');
   $('loading').hidden = !text;
   if (text) $('loading-text').textContent = text;
 }
@@ -421,6 +438,7 @@ async function open(file) {
   cancelLoad();
   openSheet('layers', false);
   toast('');
+  loadingName = `${file.name} (${(file.size / 1048576).toFixed(1)} MB)`;
   busy('Opening…');
   const fail = (message) => {
     cancelLoad();
@@ -508,6 +526,12 @@ function setTheme(name) {
 }
 $('theme-button').addEventListener('click', () => setTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light'));
 setTheme(store.get('theme') === 'light' ? 'light' : 'dark');
+
+const interrupted = store.get('loading');
+if (interrupted) {
+  store.set('loading', '');
+  toast(`The page closed while opening a drawing, probably out of memory. It got as far as “${interrupted}”.`, 0);
+}
 
 const standalone = window.navigator.standalone || matchMedia('(display-mode: standalone)').matches;
 $('install-hint').hidden = !!standalone;

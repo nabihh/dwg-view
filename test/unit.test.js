@@ -48,3 +48,22 @@ test('lengths', () => {
   assert.equal(formatLength(30.5, 'in'), '2′ 6 1/2″');
   assert.equal(formatLength(12.3456, null), '12.35 units');
 });
+
+test('a repeated heavy block is stored once, with its insertion styles and snaps', () => {
+  const line = (i) => ({ type: 'LINE', layer: '0', startPoint: { x: i, y: 0 }, endPoint: { x: i, y: 10 } });
+  const insert = (x, layer = 'A') => ({ type: 'INSERT', layer, name: 'CHAIR', insertionPoint: { x, y: 0 }, xScale: 1, yScale: 1 });
+  const s = flatten(
+    db(
+      [insert(0), insert(100), insert(200)],
+      [{ name: 'CHAIR', handle: 'B1', basePoint: { x: 0, y: 0 }, entities: Array.from({ length: 40 }, (_, i) => line(i)) }]
+    )
+  );
+  assert.equal(s.defs.length, 1);
+  assert.equal(s.insts.length, 3);
+  assert.equal(s.batches.length, 0);
+  assert.equal(s.defs[0].batches[0].layer, s.layers.findIndex((l) => l.name === 'A'));
+  assert.equal(s.defs[0].snaps.length / 4, 80);
+  const [a, , c] = s.insts;
+  assert.equal(c.m[4] - a.m[4], 200);
+  assert.equal(s.extents[2] - s.extents[0], 239);
+});

@@ -8,6 +8,11 @@ self.onmessage = async ({ data }) => {
     const transfer = [scene.snaps.buffer];
     for (const b of scene.batches) for (const c of b.chunks) transfer.push(c.data.buffer);
     for (const f of scene.fills) transfer.push(f.data.buffer);
+    for (const d of scene.defs) {
+      transfer.push(d.snaps.buffer);
+      for (const b of d.batches) for (const c of b.chunks) transfer.push(c.data.buffer);
+      for (const f of d.fills) transfer.push(f.data.buffer);
+    }
     self.postMessage({ scene }, transfer);
   } catch (err) {
     const memory = /memory|allocation/i.test(err?.message || '');

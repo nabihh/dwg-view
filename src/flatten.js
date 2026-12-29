@@ -7,6 +7,14 @@ const MAX_DEPTH = 12;
 const MAX_COMMAND_NUMBERS = 24e6; // memory guard for iPhone
 const TAU = Math.PI * 2;
 const FG = 7; // ACI 7: white on dark, black on light
+// Blocks at least this heavy are stored once and drawn at each place they are inserted.
+const SHARE_MIN = 120; // path numbers
+const newSink = () => ({ batches: new Map(), fills: [], texts: [], dots: [], snaps: [], infinite: [], insts: [], weight: 0 });
+/** Uniform scale, rotation and mirroring only: line widths stay even when drawn through it. */
+const conformal = (t) => {
+  const a = t[0] * t[0] + t[1] * t[1], b = t[2] * t[2] + t[3] * t[3];
+  return a > 0 && Math.abs(a - b) <= a * 0.02 && Math.abs(t[0] * t[2] + t[1] * t[3]) <= a * 0.01;
+};
 
 const pt = (p) => p && Number.isFinite(p.x) && Number.isFinite(p.y);
 const upper = (s) => String(s ?? '').toUpperCase();
@@ -53,12 +61,9 @@ export function flatten(db, onProgress = () => {}) {
   const dimStyles = new Map(db.tables.DIMSTYLE.entries.map((s) => [upper(s.name), s]));
   const ltscale = db.header.LTSCALE > 0 ? db.header.LTSCALE : 1;
 
-  const batches = new Map();
-  const fills = [];
-  const texts = [];
-  const infinite = [];
-  const dots = [];
-  const snaps = [];
+  let sink = newSink(); // where geometry goes: the drawing, or a shared block being built
+  const top_ = sink;
+  const defs = new Map();
   const warnings = new Map();
   const warn = (what, n = 1) => warnings.set(what, (warnings.get(what) || 0) + n);
   let budget = MAX_COMMAND_NUMBERS;
@@ -100,10 +105,11 @@ export function flatten(db, onProgress = () => {}) {
     if (cmds.length < 3 || budget <= 0) return;
     for (let i = 0; i < cmds.length; i++) if (!Number.isFinite(cmds[i])) return;
     budget -= cmds.length;
+    sink.weight += cmds.length;
     const d = dash === undefined ? dashFor(st) : dash;
     const key = `${pass}|${st.layer}|${st.gate}|${st.color}|${width ? width.toPrecision(3) : 0}|${d ? d.map((v) => v.toPrecision(3)).join(',') : ''}`;
-    let b = batches.get(key);
-    if (!b) batches.set(key, (b = { pass, layer: st.layer, gate: st.gate, color: st.color, width, dash: d, items: [] }));
+    let b = sink.batches.get(key);
+    if (!b) sink.batches.set(key, (b = { pass, layer: st.layer, gate: st.gate, color: st.color, width, dash: d, items: [] }));
     b.items.push(cmds);
     layers[st.layer].count++;
   };
@@ -111,13 +117,14 @@ export function flatten(db, onProgress = () => {}) {
   const fill = (st, cmds, { pass = PASS.FILL, alpha = 1, color = st.color } = {}) => {
     if (cmds.length < 3 || budget <= 0 || !cmds.every(Number.isFinite)) return;
     budget -= cmds.length;
-    fills.push({ pass, layer: st.layer, gate: st.gate, color, alpha, cmds });
+    sink.weight += cmds.length;
+    sink.fills.push({ pass, layer: st.layer, gate: st.gate, color, alpha, cmds });
     layers[st.layer].count++;
   };
 
   let inDimension = 0; // extension lines and arrows are not things people measure to
   const snap = (st, x, y) => {
-    if (!inDimension && Number.isFinite(x) && Number.isFinite(y) && snaps.length < 3e6) snaps.push(x, y, st.layer, st.gate);
+    if (!inDimension && Number.isFinite(x) && Number.isFinite(y) && sink.snaps.length < 1.2e6) sink.snaps.push(x, y, st.layer, st.gate);
   };
   const snapW = (st, m, p) => snap(st, ...apply(m, p.x, p.y));
 
@@ -186,7 +193,8 @@ export function flatten(db, onProgress = () => {}) {
   const addText = (st, m, t) => {
     if (!m.every(Number.isFinite) || !t.lines.some((l) => l.text.trim())) return;
     if (Math.hypot(m[0], m[1]) < 1e-12) return;
-    texts.push({ layer: st.layer, gate: st.gate, color: st.color, m, ...t });
+    sink.weight += 30;
+    sink.texts.push({ layer: st.layer, gate: st.gate, color: st.color, m, ...t });
     layers[st.layer].count++;
   };
 
@@ -462,6 +470,27 @@ export function flatten(db, onProgress = () => {}) {
     stack.delete(block);
   };
 
+  /** The block's geometry in its own coordinates, built once per distinct inherited style. */
+  const sharedBlock = (e, st, block, depth, stack) => {
+    const frozen = layers[layerIndex.get(upper(e.layer || '0')) ?? 0].frozen;
+    const key = `${block.handle}|${upper(block.name)}|${st.layer}|${st.color}|${st.lt}|${st.gate}|${frozen}`;
+    let def = defs.get(key);
+    if (def !== undefined) return def;
+    const outer = sink;
+    const before = budget;
+    sink = newSink();
+    try {
+      insertBlock(e, st, translate(-(block.basePoint?.x || 0), -(block.basePoint?.y || 0)), block, depth, stack);
+      // light blocks and construction lines are simply copied into place
+      def = !sink.infinite.length && (sink.weight >= SHARE_MIN || sink.insts.length) ? sink : null;
+      if (!def) budget = before;
+    } finally {
+      sink = outer;
+    }
+    defs.set(key, def);
+    return def;
+  };
+
   const draw = (e, m, ctx, depth, stack) => {
     if (!e || e.isVisible === false || budget <= 0) return;
     try {
@@ -546,7 +575,7 @@ export function flatten(db, onProgress = () => {}) {
         if (!pt(p) || layers[st.layer].name.toUpperCase() === 'DEFPOINTS') break;
         const q = apply(m, p.x, p.y);
         if (q.every(Number.isFinite)) {
-          dots.push({ layer: st.layer, gate: st.gate, color: st.color, x: q[0], y: q[1] });
+          sink.dots.push({ layer: st.layer, gate: st.gate, color: st.color, x: q[0], y: q[1] });
           layers[st.layer].count++;
         }
         snap(st, ...q);
@@ -637,9 +666,10 @@ export function flatten(db, onProgress = () => {}) {
             t = mul(t, rotate(e.rotation || 0));
             t = mul(t, translate(c * (e.columnSpacing || 0), r * (e.rowSpacing || 0)));
             t = mul(t, scale(e.xScale || 1, e.yScale || 1));
-            t = mul(t, translate(-(block.basePoint?.x || 0), -(block.basePoint?.y || 0)));
             snapW(st, world, p);
-            insertBlock(e, st, t, block, depth, stack);
+            const def = !inDimension && depth < MAX_DEPTH && !stack.has(block) && conformal(t) ? sharedBlock(e, st, block, depth, stack) : null;
+            if (def) sink.insts.push({ def, m: t });
+            else insertBlock(e, st, mul(t, translate(-(block.basePoint?.x || 0), -(block.basePoint?.y || 0))), block, depth, stack);
           }
         attribs();
         break;
@@ -753,7 +783,7 @@ export function flatten(db, onProgress = () => {}) {
         const d = e.unitDirection || e.direction || e.vector;
         if (pt(o) && pt(d)) {
           const a = apply(m, o.x, o.y), b = apply(m, o.x + d.x, o.y + d.y);
-          infinite.push({ st, a, d: [b[0] - a[0], b[1] - a[1]], ray: e.type === 'RAY' });
+          sink.infinite.push({ st, a, d: [b[0] - a[0], b[1] - a[1]], ray: e.type === 'RAY' });
         }
         break;
       }
@@ -807,7 +837,7 @@ export function flatten(db, onProgress = () => {}) {
   });
   if (budget <= 0) warn('very large drawing: some objects were left out to save memory');
 
-  return finish({ layers, batches: [...batches.values()], fills, texts, infinite, snaps, warnings, dots, paper, units: db.header.INSUNITS || 0 });
+  return finish({ layers, ...top_, batches: [...top_.batches.values()], warnings, paper, units: db.header.INSUNITS || 0 });
 }
 
 // ---- post-processing: extents, re-centring, spatial chunks ---------------------
@@ -864,7 +894,7 @@ const empty = () => [Infinity, Infinity, -Infinity, -Infinity];
 
 /** Shift all coordinates so the drawing sits near 0,0 (canvas uses 32-bit floats). */
 function shift(c, ox, oy) {
-  const out = Float64Array.from(c);
+  const out = Float32Array.from(c);
   for (let i = 0; i < out.length; ) {
     const k = out[i];
     if (k === M || k === L || k === A) (out[i + 1] -= ox), (out[i + 2] -= oy);
@@ -896,15 +926,72 @@ export function robustExtents(boxes) {
   return kept > boxes.length * 0.9 && size(all) > size(near) * 2.5 ? near : all;
 }
 
-function finish(s) {
-  const itemBoxes = [];
-  for (const b of s.batches) {
-    b.boxes = b.items.map(cmdBounds);
-    for (const box of b.boxes) itemBoxes.push(box);
+/** Group path items into spatial chunks so zoomed-in redraws can skip most of the drawing. */
+function pack(list, ox, oy, cell) {
+  const batches = [];
+  for (const b of list) {
+    const chunks = new Map();
+    b.items.forEach((c, i) => {
+      const box = b.boxes[i];
+      if (!box.every(Number.isFinite)) return;
+      const big = box[2] - box[0] > cell || box[3] - box[1] > cell;
+      const key = big ? 'big' : `${Math.floor((box[0] - ox) / cell)},${Math.floor((box[1] - oy) / cell)}`;
+      let ch = chunks.get(key);
+      if (!ch || ch.data.length > 6000) {
+        if (ch) chunks.set(`${key}#${chunks.size}`, ch);
+        chunks.set(key, (ch = { data: [], box: empty() }));
+      }
+      for (let k = 0; k < c.length; k++) ch.data.push(c[k]);
+      union(ch.box, box);
+    });
+    batches.push({
+      pass: b.pass, layer: b.layer, gate: b.gate, color: b.color, width: b.width, dash: b.dash,
+      chunks: [...chunks.values()].map((c) => ({ data: shift(c.data, ox, oy), box: [c.box[0] - ox, c.box[1] - oy, c.box[2] - ox, c.box[3] - oy] })),
+    });
+    b.items = b.boxes = null;
   }
-  for (const f of s.fills) itemBoxes.push((f.box = cmdBounds(f.cmds)));
-  for (const t of s.texts) itemBoxes.push((t.box = textBounds(t)));
-  for (const d of s.dots) itemBoxes.push([d.x, d.y, d.x, d.y]);
+  return batches.sort((a, b) => a.pass - b.pass);
+}
+
+/** Computes item boxes for one sink and appends them to `out`. */
+function measureItems(s, out) {
+  for (const b of s.batches.values()) {
+    b.boxes = b.items.map(cmdBounds);
+    for (const box of b.boxes) out.push(box);
+  }
+  for (const f of s.fills) out.push((f.box = cmdBounds(f.cmds)));
+  for (const t of s.texts) out.push((t.box = textBounds(t)));
+  for (const d of s.dots) out.push([d.x, d.y, d.x, d.y]);
+}
+
+const corners = (m, b) => {
+  const c = [apply(m, b[0], b[1]), apply(m, b[2], b[1]), apply(m, b[2], b[3]), apply(m, b[0], b[3])];
+  return [Math.min(...c.map((p) => p[0])), Math.min(...c.map((p) => p[1])), Math.max(...c.map((p) => p[0])), Math.max(...c.map((p) => p[1]))];
+};
+
+const packFill = (f, ox, oy) => ({ pass: f.pass, layer: f.layer, gate: f.gate, color: f.color, alpha: f.alpha, data: shift(f.cmds, ox, oy), box: [f.box[0] - ox, f.box[1] - oy, f.box[2] - ox, f.box[3] - oy] });
+
+function finish(s) {
+  // Unroll the tree of shared blocks into one flat list of placements.
+  const defList = [], placed = [];
+  const place = (def, m) => {
+    if (placed.length >= 2e5) return;
+    if (def.index === undefined) {
+      def.index = defList.length;
+      defList.push(def);
+      const own = [];
+      measureItems(def, own);
+      def.box = own.filter((b) => b.every(Number.isFinite)).reduce(union, empty());
+    }
+    if (def.box[2] >= def.box[0]) placed.push({ def: def.index, m, box: corners(m, def.box) });
+    for (const child of def.insts) place(child.def, mul(m, child.m));
+  };
+  for (const inst of s.insts) place(inst.def, inst.m);
+
+  const sink = { ...s, batches: new Map(s.batches.map((b, i) => [i, b])) };
+  const itemBoxes = [];
+  measureItems(sink, itemBoxes);
+  for (const p of placed) itemBoxes.push(p.box);
   const good = itemBoxes.filter((b) => b.every(Number.isFinite));
   let extents = good.length ? robustExtents(good) : [0, 0, 100, 100];
 
@@ -929,45 +1016,29 @@ function finish(s) {
 
   const ox = cx, oy = cy;
   const size = Math.max(extents[2] - extents[0], extents[3] - extents[1]) || 1;
-  const cell = size / 6;
   const local = (b) => [b[0] - ox, b[1] - oy, b[2] - ox, b[3] - oy];
+  const moved = (m) => [m[0], m[1], m[2], m[3], m[4] - ox, m[5] - oy];
 
-  const batches = [];
-  for (const b of s.batches) {
-    // group items into spatial chunks so zoomed-in redraws can skip most of the drawing
-    const chunks = new Map();
-    b.items.forEach((c, i) => {
-      const box = b.boxes[i];
-      if (!box.every(Number.isFinite)) return;
-      const big = box[2] - box[0] > cell || box[3] - box[1] > cell;
-      const key = big ? 'big' : `${Math.floor((box[0] - ox) / cell)},${Math.floor((box[1] - oy) / cell)}`;
-      let ch = chunks.get(key);
-      if (!ch || ch.data.length > 6000) {
-        if (ch) chunks.set(`${key}#${chunks.size}`, ch);
-        chunks.set(key, (ch = { data: [], box: empty() }));
-      }
-      for (let k = 0; k < c.length; k++) ch.data.push(c[k]);
-      union(ch.box, box);
-    });
-    batches.push({
-      pass: b.pass, layer: b.layer, gate: b.gate, color: b.color, width: b.width, dash: b.dash,
-      chunks: [...chunks.values()].map((c) => ({ data: shift(c.data, ox, oy), box: local(c.box) })),
-    });
-  }
-  batches.sort((a, b) => a.pass - b.pass);
-
-  const fills = s.fills.map((f) => ({ pass: f.pass, layer: f.layer, gate: f.gate, color: f.color, alpha: f.alpha, data: shift(f.cmds, ox, oy), box: local(f.box) }));
-  const texts = s.texts.map((t) => ({ ...t, m: [t.m[0], t.m[1], t.m[2], t.m[3], t.m[4] - ox, t.m[5] - oy], box: local(t.box) }));
+  // shared blocks stay in their own coordinates
+  const defs = defList.map((d) => ({
+    batches: pack(d.batches.values(), 0, 0, Infinity),
+    fills: d.fills.map((f) => packFill(f, 0, 0)),
+    texts: d.texts,
+    dots: d.dots,
+    snaps: Float32Array.from(d.snaps),
+  }));
   const snaps = Float64Array.from(s.snaps);
   for (let i = 0; i < snaps.length; i += 4) (snaps[i] -= ox), (snaps[i + 1] -= oy);
 
   return {
     layers: s.layers,
-    batches,
-    fills,
-    texts,
+    batches: pack(s.batches, ox, oy, size / 6),
+    fills: s.fills.map((f) => packFill(f, ox, oy)),
+    texts: s.texts.map((t) => ({ ...t, m: moved(t.m), box: local(t.box) })),
     dots: s.dots.map((d) => ({ ...d, x: d.x - ox, y: d.y - oy })),
     snaps,
+    defs,
+    insts: placed.map((p) => ({ def: p.def, m: moved(p.m), box: local(p.box) })),
     origin: [ox, oy],
     extents: local(extents),
     units: s.units,

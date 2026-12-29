@@ -1,7 +1,7 @@
 // Canvas 2D renderer. The drawing is painted progressively into a back buffer; while the user
 // is pinching or panning, the last finished frame is moved and scaled, so gestures stay smooth
 // no matter how big the drawing is.
-import { M, L, A } from './geom.js';
+import { M, L, A, mul } from './geom.js';
 import { aciRgb } from './colors.js';
 
 export const THEMES = {
@@ -71,6 +71,7 @@ export function createRenderer(canvas) {
     if (p) return p;
     p = new Path2D();
     const d = obj.data;
+    obj.size = d.length;
     for (let i = 0; i < d.length; ) {
       const c = d[i];
       if (c === M) p.moveTo(d[i + 1], d[i + 2]), (i += 3);
@@ -79,6 +80,7 @@ export function createRenderer(canvas) {
       else p.closePath(), (i += 1);
     }
     paths.set(obj, p);
+    obj.data = null; // the path holds it now; don't keep two copies
     return p;
   };
 
@@ -150,8 +152,8 @@ export function createRenderer(canvas) {
     return l;
   }
 
-  function drawText(c, t, v, pr) {
-    const [a, b, cc, d, e, f] = t.m;
+  function drawText(c, t, v, pr, m = t.m) {
+    const [a, b, cc, d, e, f] = m;
     const px = Math.hypot(cc, d) * v.s * pr; // height on screen, device px
     const l = layout(c, t);
     const unit = FONT_PX * CAP;
@@ -199,48 +201,80 @@ export function createRenderer(canvas) {
     const hair = 1 / v.s; // one CSS px
     let work = 0;
     c.lineJoin = 'round';
-    for (let pass = 0; pass <= 4; pass++) {
-      for (const f of scene.fills) {
-        if (f.pass !== pass || !shown(f) || !hit(f.box, vb)) continue;
-        world();
+    // `k` is the scale of the block placement being drawn (1 for the drawing itself)
+    function* shapes(fills, batches, pass, set, k, cull) {
+      const px = hair / k;
+      for (const f of fills) {
+        if (f.pass !== pass || !shown(f) || (cull && !hit(f.box, vb))) continue;
+        set();
         c.fillStyle = f.color === -1 ? theme.bg : css(f.color, f.alpha);
         c.fill(pathOf(f), 'evenodd');
-        work += f.data.length;
+        work += f.size;
         if (work > 3000) (work = 0), yield;
       }
-      for (const b of scene.batches) {
+      for (const b of batches) {
         if (b.pass !== pass || !shown(b)) continue;
         let dash = null;
         if (b.dash) {
-          const period = b.dash.reduce((s, x) => s + x, 0) * v.s;
+          const period = b.dash.reduce((s, x) => s + x, 0) * v.s * k;
           // below a few pixels a dash pattern reads as solid and only costs time
-          if (period > 4 && period < 4000) dash = b.dash.map((x) => (x === 0 ? hair * 1.2 : x));
+          if (period > 4 && period < 4000) dash = b.dash.map((x) => (x === 0 ? px * 1.2 : x));
         }
         for (const chunk of b.chunks) {
-          if (!hit(chunk.box, vb)) continue;
-          world();
+          if (cull && !hit(chunk.box, vb)) continue;
+          set();
           c.strokeStyle = css(b.color);
-          c.lineWidth = b.width ? Math.max(b.width, hair) : hair * (pass === 1 ? 0.7 : 1);
+          c.lineWidth = b.width ? Math.max(b.width, px) : px * (pass === 1 ? 0.7 : 1);
           c.lineCap = b.width ? 'butt' : 'round'; // round caps make zero-length POINT segments visible
           c.setLineDash(dash || []);
-          c.stroke(pathOf(chunk));
-          work += chunk.data.length;
+          const path = pathOf(chunk);
+          c.stroke(path);
+          work += chunk.size;
           if (work > 6000) (work = 0), yield;
         }
       }
     }
+    // placements on screen and big enough to see
+    const insts = scene.insts.filter((i) => hit(i.box, vb) && Math.max(i.box[2] - i.box[0], i.box[3] - i.box[1]) * v.s > 0.6);
+    for (let pass = 0; pass <= 4; pass++) {
+      yield* shapes(scene.fills, scene.batches, pass, world, 1, true);
+      for (const inst of insts) {
+        const def = scene.defs[inst.def];
+        const [a, b, cc, d, e, f] = inst.m;
+        const s = v.s * pr;
+        const set = () => c.setTransform(a * s, -b * s, cc * s, -d * s, (e * v.s + v.x) * pr, (-f * v.s + v.y) * pr);
+        yield* shapes(def.fills, def.batches, pass, set, Math.sqrt(Math.abs(a * d - b * cc)), false);
+      }
+    }
     c.setLineDash([]);
     c.setTransform(pr, 0, 0, pr, 0, 0);
+    const dot = (d, x, y) => {
+      c.fillStyle = css(d.color);
+      c.fillRect(x * v.s + v.x - 1, -y * v.s + v.y - 1, 2, 2);
+    };
     for (const d of scene.dots) {
       if (!shown(d)) continue;
-      c.fillStyle = css(d.color);
-      c.fillRect(d.x * v.s + v.x - 1, -d.y * v.s + v.y - 1, 2, 2);
+      dot(d, d.x, d.y);
       if ((work += 4) > 6000) (work = 0), yield;
     }
+    for (const inst of insts)
+      for (const d of scene.defs[inst.def].dots) {
+        if (!shown(d)) continue;
+        const [a, b, cc, dd, e, f] = inst.m;
+        dot(d, a * d.x + cc * d.y + e, b * d.x + dd * d.y + f);
+        if ((work += 4) > 6000) (work = 0), yield;
+      }
     for (const t of scene.texts) {
       if (!shown(t) || !hit(t.box, vb)) continue;
       drawText(c, t, v, pr);
       if ((work += 300) > 3000) (work = 0), yield;
+    }
+    for (const inst of insts) {
+      for (const t of scene.defs[inst.def].texts) {
+        if (!shown(t)) continue;
+        drawText(c, t, v, pr, mul(inst.m, t.m));
+        if ((work += 300) > 3000) (work = 0), yield;
+      }
     }
   }
 
