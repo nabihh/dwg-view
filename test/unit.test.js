@@ -82,3 +82,34 @@ test('a clipped block keeps its boundary, and the fit ignores what is cut off', 
   assert.equal(s.extents[2] - s.extents[0], 100);
   assert.equal(s.extents[3] - s.extents[1], 50);
 });
+
+// An insert of a 1000x1000 block, clipped, with the matrices a CAD program stores.
+const clippedPlan = (filter) => {
+  const block = { name: 'PLAN', handle: 'B1', basePoint: { x: 10, y: 0 }, entities: [line(10, 0, 1010, 1000)] };
+  const insert = { type: 'INSERT', layer: 'A', name: 'PLAN', insertionPoint: { x: 5000, y: 3000 }, xScale: 2, yScale: 2, ownerDictionaryHardId: 'D1' };
+  const data = db([insert], [block]);
+  data.objects = {
+    DICTIONARY: [{ handle: 'D1', entries: { ACAD_FILTER: 'D2' } }, { handle: 'D2', entries: { SPATIAL: 'F1' } }],
+    SPATIAL_FILTER: [{ handle: 'F1', ...filter }],
+  };
+  return flatten(data);
+};
+// drawing -> block is the inverse of p' = 2 (p - base) + insertion
+const invertBlockMatrix = [0.5, 0, 0, -2490, 0, 0.5, 0, -1500, 0, 0, 1, 0];
+const size = (s) => [s.extents[2] - s.extents[0], s.extents[3] - s.extents[1]];
+
+test('a clip boundary stored in its own coordinate system lands on the block', () => {
+  // boundary space is the drawing shifted so that the insertion point is its origin
+  const s = clippedPlan({ vertices: [{ x: 0, y: 0 }, { x: 400, y: 200 }], matrix: [1, 0, 0, -5000, 0, 1, 0, -3000, 0, 0, 1, 0], invertBlockMatrix });
+  assert.deepEqual(size(s), [400, 200]);
+  assert.equal(s.warnings.length, 0);
+});
+
+test('a clip that is switched off, or misses the block, shows the whole block', () => {
+  const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  const off = clippedPlan({ vertices: [{ x: 5000, y: 3000 }, { x: 5400, y: 3200 }], clipBoundaryVisible: false, matrix: identity, invertBlockMatrix });
+  assert.deepEqual(size(off), [2000, 2000]);
+  const miss = clippedPlan({ vertices: [{ x: 90000, y: 90000 }, { x: 90400, y: 90200 }], matrix: identity, invertBlockMatrix });
+  assert.deepEqual(size(miss), [2000, 2000]);
+  assert.match(miss.warnings[0], /shown in full/);
+});

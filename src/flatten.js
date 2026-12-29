@@ -59,11 +59,19 @@ export function flatten(db, onProgress = () => {}) {
   const clipOf = (e) => {
     const dict = dictionaries.get(dictionaries.get(e.ownerDictionaryHardId)?.entries?.ACAD_FILTER);
     const f = filters.get(dict?.entries?.SPATIAL);
-    if (!f?.vertices || f.vertices.length < 2) return null;
+    // no filter, or XCLIP switched off (the boundary stays in the file)
+    if (!f?.vertices || f.vertices.length < 2 || f.clipBoundaryVisible === false) return null;
     let v = f.vertices;
     if (v.length === 2) v = [v[0], { x: v[1].x, y: v[0].y }, v[1], { x: v[0].x, y: v[1].y }]; // rectangle
-    const k = f.invertBlockMatrix; // 3x4, row by row
-    const out = v.map((p) => (k?.length === 12 ? [k[0] * p.x + k[1] * p.y + k[3], k[4] * p.x + k[5] * p.y + k[7]] : [p.x, p.y]));
+    // Vertices are in the boundary's own space: undo `matrix` to get to the drawing as it was
+    // when clipped, then `invertBlockMatrix` to get into the block. Both are 3x4, row by row.
+    const plane = (k) => (k?.length === 12 ? [k[0], k[4], k[1], k[5], k[3], k[7]] : IDENTITY);
+    const t = plane(f.matrix);
+    const det = t[0] * t[3] - t[1] * t[2];
+    if (!det) return null;
+    const back = [t[3] / det, -t[1] / det, -t[2] / det, t[0] / det, (t[2] * t[5] - t[3] * t[4]) / det, (t[1] * t[4] - t[0] * t[5]) / det];
+    const toBlock = mul(plane(f.invertBlockMatrix), back);
+    const out = v.map((p) => apply(toBlock, p.x, p.y));
     return out.every((p) => p.every(Number.isFinite)) ? out : null;
   };
 
@@ -993,14 +1001,38 @@ const packFill = (f, ox, oy) => ({ pass: f.pass, layer: f.layer, gate: f.gate, c
 function finish(s) {
   // Unroll the tree of shared blocks into one flat list of placements.
   const defList = [], placed = [];
+  const ownBox = (def) => {
+    if (!def.box) {
+      const own = [];
+      measureItems(def, own);
+      def.box = own.filter((b) => b.every(Number.isFinite)).reduce(union, empty());
+    }
+    return def.box;
+  };
+  const contentBox = (def) =>
+    (def.content ??= def.insts.reduce((box, c) => {
+      const inner = contentBox(c.def);
+      return inner[2] >= inner[0] ? union(box, corners(c.m, inner)) : box;
+    }, [...ownBox(def)]));
+  const missed = new Set();
+  const usable = (inst) => {
+    if (!inst.clip) return false;
+    const a = contentBox(inst.def);
+    const b = [0, 0, 0, 0];
+    b[0] = Math.min(...inst.clip.map((q) => q[0]));
+    b[1] = Math.min(...inst.clip.map((q) => q[1]));
+    b[2] = Math.max(...inst.clip.map((q) => q[0]));
+    b[3] = Math.max(...inst.clip.map((q) => q[1]));
+    const overlaps = b[0] <= a[2] && b[2] >= a[0] && b[1] <= a[3] && b[3] >= a[1];
+    if (!overlaps) missed.add(inst);
+    return overlaps;
+  };
   const place = (def, m, clips) => {
     if (placed.length >= 2e5) return;
     if (def.index === undefined) {
       def.index = defList.length;
       defList.push(def);
-      const own = [];
-      measureItems(def, own);
-      def.box = own.filter((b) => b.every(Number.isFinite)).reduce(union, empty());
+      ownBox(def);
     }
     if (def.box[2] >= def.box[0]) {
       // only what is inside the clip boundaries counts towards the extents
@@ -1012,8 +1044,9 @@ function finish(s) {
     }
     for (const child of def.insts) descend(child, mul(m, child.m), clips);
   };
-  const descend = (inst, m, clips) => place(inst.def, m, inst.clip ? [...(clips || []), inst.clip.map(([x, y]) => apply(m, x, y))] : clips);
+  const descend = (inst, m, clips) => place(inst.def, m, usable(inst) ? [...(clips || []), inst.clip.map(([x, y]) => apply(m, x, y))] : clips);
   for (const inst of s.insts) descend(inst, inst.m);
+  if (missed.size) s.warnings.set('clipped block(s) shown in full because the boundary could not be placed', missed.size);
 
   const sink = { ...s, batches: new Map(s.batches.map((b, i) => [i, b])) };
   const itemBoxes = [];
